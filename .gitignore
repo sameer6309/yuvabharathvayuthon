@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.*.local
+tsconfig.tsbuildinfo
+data/auth-secret.key
+data/auth-store.json
+# Separate nested repositories
+yuva bharath/
+yuva bharath 2/
+yuva-bharath 1/
