@@ -60,6 +60,16 @@ export function Footer() {
                 </Link>
               </li>
               <li>
+                <Link href="/login/mentor" className="hover:text-white">
+                  Mentor Login
+                </Link>
+              </li>
+              <li>
+                <Link href="/login/organiser" className="hover:text-white">
+                  Organiser Login
+                </Link>
+              </li>
+              <li>
                 <Link href="/login/recruiter" className="hover:text-white">
                   Recruiter Login
                 </Link>
@@ -67,6 +77,11 @@ export function Footer() {
               <li>
                 <Link href="/login/college" className="hover:text-white">
                   College Login
+                </Link>
+              </li>
+              <li>
+                <Link href="/login/government" className="hover:text-white">
+                  Government Login
                 </Link>
               </li>
               <li>

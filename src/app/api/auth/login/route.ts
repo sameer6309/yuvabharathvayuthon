@@ -3,6 +3,7 @@ import {
   authenticateCredentials,
   buildSessionCookieConfig,
   cacheAuthenticatedAccount,
+  PUBLIC_REGISTER_ROLES,
   ROLE_PORTAL_MAP,
   verifyPasswordHash,
 } from "@/lib/server-auth";
@@ -35,6 +36,8 @@ const VALID_ROLES = new Set<UserRole>([
   "admin",
 ]);
 
+const PUBLIC_ROLES_SET = new Set<UserRole>(PUBLIC_REGISTER_ROLES);
+
 const ROLE_PRIORITY: UserRole[] = [
   "admin",
   "government",
@@ -48,33 +51,78 @@ const ROLE_PRIORITY: UserRole[] = [
 const AUTH_SB_BACKOFF_MS = 5_000;
 let authSbBackoffUntil = 0;
 
-function logAuthLogin(level: "info" | "warn" | "error", msg: string, meta?: Record<string, unknown>) {
+function isMissingTableError(err: { code?: string | null; message?: string | null } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table")
+  );
+}
+
+function isMissingColumnError(err: { code?: string | null; message?: string | null } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "42703" || code === "PGRST204" || msg.includes("could not find the");
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, "\\$&");
+}
+
+function logAuthLogin(
+  level: "info" | "warn" | "error",
+  msg: string,
+  meta?: Record<string, unknown>
+) {
   const safeMeta = meta ? ` ${JSON.stringify(meta)}` : "";
   if (level === "error") console.error(`[Auth Login] ${msg}${safeMeta}`);
   else if (level === "warn") console.warn(`[Auth Login] ${msg}${safeMeta}`);
   else console.info(`[Auth Login] ${msg}${safeMeta}`);
 }
 
-function pickRoleFromRows(
-  rows: Array<{ role?: string | null }> | null | undefined,
-  preferredMetaRole?: string | null
+/**
+ * Resolves role with strict privilege safety:
+ * 1. Authoritative public.user_roles rows (when table exists and has rows)
+ * 2. Server-only app_metadata.role (cannot be edited by clients)
+ * 3. user_metadata.role ONLY if it is one of the 5 public roles (NEVER admin/government)
+ * 4. Default: 'student'
+ */
+function resolveSafeRole(
+  roleRows: Array<{ role?: string | null }> | null | undefined,
+  appMetaRole?: string | null,
+  userMetaRole?: string | null
 ): UserRole {
-  const found = (rows || [])
+  const found = (roleRows || [])
     .map((r) => String(r?.role || "").toLowerCase() as UserRole)
     .filter((r) => VALID_ROLES.has(r));
 
   if (found.length === 1) return found[0];
   if (found.length > 1) {
-    if (preferredMetaRole && found.includes(preferredMetaRole as UserRole)) {
-      return preferredMetaRole as UserRole;
+    const normalizedApp = String(appMetaRole || "").toLowerCase() as UserRole;
+    if (normalizedApp && found.includes(normalizedApp)) {
+      return normalizedApp;
     }
     for (const r of ROLE_PRIORITY) {
       if (found.includes(r)) return r;
     }
   }
 
-  const meta = String(preferredMetaRole || "student").toLowerCase() as UserRole;
-  return VALID_ROLES.has(meta) ? meta : "student";
+  const normalizedApp = String(appMetaRole || "").toLowerCase() as UserRole;
+  if (VALID_ROLES.has(normalizedApp)) {
+    return normalizedApp;
+  }
+
+  const normalizedUserMeta = String(userMetaRole || "").toLowerCase() as UserRole;
+  if (PUBLIC_ROLES_SET.has(normalizedUserMeta)) {
+    return normalizedUserMeta;
+  }
+
+  return "student";
 }
 
 async function trySupabaseAuthSignIn(
@@ -133,52 +181,57 @@ async function trySupabaseAuthSignIn(
 
     authSbBackoffUntil = 0;
 
-    // Query profile & roles safely without string-interpolated .or() filters
     const adminClient = getSupabaseServerClient() ?? supabase;
-    let role: UserRole = pickRoleFromRows([], sbUser.user_metadata?.role as string | undefined);
+    const appMetaRole = (sbUser.app_metadata?.role as string | undefined) || null;
+    const userMetaRole = (sbUser.user_metadata?.role as string | undefined) || null;
+
+    let role: UserRole = resolveSafeRole([], appMetaRole, userMetaRole);
     let name =
-      (sbUser.user_metadata?.name as string | undefined) ||
       (sbUser.user_metadata?.full_name as string | undefined) ||
+      (sbUser.user_metadata?.name as string | undefined) ||
       email.split("@")[0];
-    let organisation = (sbUser.user_metadata?.organisation as string | undefined) || "";
+    let organisation =
+      (sbUser.user_metadata?.organisation as string | undefined) ||
+      (sbUser.user_metadata?.education as string | undefined) ||
+      "";
     let state = (sbUser.user_metadata?.state as string | undefined) || undefined;
     let district = (sbUser.user_metadata?.district as string | undefined) || undefined;
     let profileId = sbUser.id;
 
     try {
-      let { data: profile, error: profErr } = await adminClient
+      // Primary lookup: profiles.id === auth.users.id (UUID)
+      let profile: Record<string, unknown> | null = null;
+      const byIdRes = await adminClient
         .from("profiles")
         .select("*")
-        .eq("auth_user_id", sbUser.id)
-        .maybeSingle();
+        .eq("id", sbUser.id)
+        .limit(1);
 
-      if (!profile) {
-        const byId = await adminClient
-          .from("profiles")
-          .select("*")
-          .eq("id", sbUser.id)
-          .maybeSingle();
-        if (!byId.error) {
-          profile = byId.data;
-          profErr = null;
-        }
-      }
-
-      if (!profile) {
-        const byEmail = await adminClient
-          .from("profiles")
-          .select("*")
-          .eq("email", email)
-          .maybeSingle();
-        profile = byEmail.data;
-        profErr = byEmail.error;
-      }
-
-      if (profErr) {
-        logAuthLogin("warn", "Supabase profile lookup error after Auth sign-in.", {
-          code: profErr.code,
-          message: profErr.message,
+      if (byIdRes.error) {
+        logAuthLogin("warn", "Supabase profile lookup by UUID failed.", {
+          code: byIdRes.error.code || undefined,
+          message: byIdRes.error.message,
         });
+      } else if (Array.isArray(byIdRes.data) && byIdRes.data.length > 0) {
+        profile = byIdRes.data[0] as Record<string, unknown>;
+      }
+
+      // Fallback lookup: case-insensitive email (duplicate-safe with .limit(1))
+      if (!profile) {
+        const byEmailRes = await adminClient
+          .from("profiles")
+          .select("*")
+          .ilike("email", escapeLikePattern(email))
+          .limit(1);
+
+        if (byEmailRes.error) {
+          logAuthLogin("warn", "Supabase profile lookup by email failed.", {
+            code: byEmailRes.error.code || undefined,
+            message: byEmailRes.error.message,
+          });
+        } else if (Array.isArray(byEmailRes.data) && byEmailRes.data.length > 0) {
+          profile = byEmailRes.data[0] as Record<string, unknown>;
+        }
       }
 
       if (profile) {
@@ -186,8 +239,8 @@ async function trySupabaseAuthSignIn(
           return { status: "not_approved" };
         }
         profileId = String(profile.id || sbUser.id);
-        name = String(profile.name || profile.full_name || name);
-        organisation = String(profile.institution || profile.education || organisation);
+        name = String(profile.full_name || profile.name || name);
+        organisation = String(profile.education || profile.institution || organisation);
         district = profile.district ? String(profile.district) : district;
         state = profile.state ? String(profile.state) : state;
 
@@ -198,15 +251,22 @@ async function trySupabaseAuthSignIn(
           .limit(10);
 
         if (roleErr) {
-          logAuthLogin("warn", "Supabase user_roles lookup error after Auth sign-in.", {
-            code: roleErr.code,
-            message: roleErr.message,
-          });
+          if (isMissingTableError(roleErr)) {
+            logAuthLogin(
+              "warn",
+              "public.user_roles table not found; using temporary app_metadata.role fallback until Migration 0006 is executed.",
+              { code: roleErr.code || undefined }
+            );
+          } else {
+            logAuthLogin("warn", "Supabase user_roles lookup error after Auth sign-in.", {
+              code: roleErr.code || undefined,
+              message: roleErr.message,
+            });
+          }
+          role = resolveSafeRole([], appMetaRole, userMetaRole);
+        } else {
+          role = resolveSafeRole(roleRows, appMetaRole, userMetaRole);
         }
-        role = pickRoleFromRows(
-          roleRows,
-          (profile.role as string | undefined) || (sbUser.user_metadata?.role as string | undefined)
-        );
       }
     } catch (lookupErr) {
       logAuthLogin("warn", "Unexpected error loading profile/role from Supabase.", {
@@ -250,23 +310,28 @@ async function trySupabaseProfilePasswordLogin(
   if (!sbAdmin) return { status: "unavailable" };
 
   try {
-    const { data: row, error } = await sbAdmin
+    const { data: rows, error } = await sbAdmin
       .from("profiles")
       .select("*")
-      .eq("email", email)
-      .maybeSingle();
+      .ilike("email", escapeLikePattern(email))
+      .limit(1);
 
     if (error) {
-      logAuthLogin("error", "Supabase profiles password lookup failed.", {
-        code: error.code,
+      if (isMissingColumnError(error)) {
+        return { status: "not_found_or_mismatch" };
+      }
+      logAuthLogin("error", "Supabase profiles lookup failed during fallback check.", {
+        code: error.code || undefined,
         message: error.message,
       });
       return { status: "unavailable" };
     }
 
+    const row = Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined) : undefined;
     if (!row) return { status: "not_found_or_mismatch" };
     if (row.approved === false) return { status: "not_approved" };
 
+    // On live schema without password_salt/password_hash columns, Supabase Auth is authoritative
     if (!row.password_salt || !row.password_hash) {
       return { status: "not_found_or_mismatch" };
     }
@@ -281,26 +346,26 @@ async function trySupabaseProfilePasswordLogin(
     const { data: roleRows, error: roleErr } = await sbAdmin
       .from("user_roles")
       .select("role")
-      .eq("profile_id", row.id)
+      .eq("profile_id", String(row.id))
       .limit(10);
 
-    if (roleErr) {
+    if (roleErr && !isMissingTableError(roleErr)) {
       logAuthLogin("warn", "Supabase user_roles lookup failed during profile hash login.", {
-        code: roleErr.code,
+        code: roleErr.code || undefined,
         message: roleErr.message,
       });
     }
 
-    const role = pickRoleFromRows(roleRows, (row.role as string | undefined) || null);
+    const role = resolveSafeRole(roleRows, null, null);
 
     return {
       status: "success",
       user: {
         id: String(row.id),
-        name: String(row.name || row.full_name || email.split("@")[0]),
+        name: String(row.full_name || row.name || email.split("@")[0]),
         email: String(row.email || email).toLowerCase(),
         role,
-        organisation: String(row.institution || row.education || ""),
+        organisation: String(row.education || row.institution || ""),
         district: row.district ? String(row.district) : undefined,
         state: row.state ? String(row.state) : undefined,
         isDemo: false,
@@ -355,7 +420,7 @@ export async function POST(request: Request) {
         authSource = "supabase-auth";
       }
 
-      // 2. Fallback: Supabase PostgreSQL public.profiles scrypt password hash verification
+      // 2. Fallback: Supabase PostgreSQL scrypt password hash verification (only if columns exist)
       if (!resolvedUser) {
         const sbProfileAuth = await trySupabaseProfilePasswordLogin(normalizedEmail, password);
         if (sbProfileAuth.status === "unverified") {
@@ -480,17 +545,19 @@ export async function POST(request: Request) {
       authSource,
     });
 
-    // Best-effort timestamp update & audit log
+    // Best-effort local SQLite timestamp update (skip Supabase updated_at if column is absent)
     if (storageMode === "supabase") {
       const sbAdmin = getSupabaseServerClient();
       if (sbAdmin) {
-        try {
-          await sbAdmin
-            .from("profiles")
-            .update({ updated_at: new Date().toISOString() })
-            .eq("id", resolvedUser.id);
-        } catch {
-          // Non-fatal timestamp update
+        const { error: updErr } = await sbAdmin
+          .from("profiles")
+          .update({ updated_at: new Date().toISOString() })
+          .eq("id", resolvedUser.id);
+        if (updErr && !isMissingColumnError(updErr)) {
+          logAuthLogin("warn", "Optional profiles.updated_at update failed.", {
+            code: updErr.code || undefined,
+            message: updErr.message,
+          });
         }
       }
     }

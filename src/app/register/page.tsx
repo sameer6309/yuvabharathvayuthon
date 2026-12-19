@@ -186,7 +186,7 @@ export default function RegisterPage() {
 
   useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
-    const t = sp.get("type");
+    const t = sp.get("type") || sp.get("role");
     if (
       t === "student" ||
       t === "mentor" ||

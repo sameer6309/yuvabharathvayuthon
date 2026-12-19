@@ -6,6 +6,18 @@ import {
   isProductionServerless,
 } from "@/lib/supabase";
 
+function isMissingTableError(err: { code?: string | null; message?: string | null } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table")
+  );
+}
+
 /**
  * Safe read-only Supabase connectivity and auth-configuration diagnostic.
  * Never creates tables and never returns row PII, passwords, tokens, or secret values.
@@ -81,13 +93,36 @@ export async function GET(request: Request) {
       );
     }
 
-    // 1. Read-only inspection of existing exposed PostgREST tables (with 5s timeout)
+    // 1. Verify public/anon/publishable key against GoTrue health endpoint
+    //    (works for both new sb_publishable_* keys and legacy JWT anon keys; sb_publishable_*
+    //    keys intentionally return 401 on /rest/v1/ OpenAPI schema introspection).
+    const authHeaders: Record<string, string> = { apikey: key };
+    if (key.startsWith("eyJ")) {
+      authHeaders.Authorization = `Bearer ${key}`;
+    }
+    const authHealthRes = await fetch(`${baseUrl}/auth/v1/health`, {
+      method: "GET",
+      headers: authHeaders,
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
+    const publicKeyStatus = authHealthRes.ok
+      ? "valid"
+      : authHealthRes.status === 401
+      ? "unauthorized_401"
+      : `http_${authHealthRes.status}`;
+
+    // Optional PostgREST OpenAPI table discovery (best-effort; skipped cleanly if 401 on publishable key)
+    const schemaHeaders: Record<string, string> = {
+      apikey: key,
+      Accept: "application/openapi+json",
+    };
+    if (key.startsWith("eyJ")) {
+      schemaHeaders.Authorization = `Bearer ${key}`;
+    }
     const schemaRes = await fetch(`${baseUrl}/rest/v1/`, {
       method: "GET",
-      headers: {
-        apikey: key,
-        Accept: "application/openapi+json",
-      },
+      headers: schemaHeaders,
       cache: "no-store",
       signal: AbortSignal.timeout(5000),
     });
@@ -105,7 +140,15 @@ export async function GET(request: Request) {
       }
     }
 
-    const authTablesCheck: Record<string, { accessible: boolean; rowCount?: number | null; error?: string }> = {};
+    const authTablesCheck: Record<
+      string,
+      {
+        status: "accessible" | "missing_table" | "error";
+        accessible: boolean;
+        rowCount?: number | null;
+        error?: string;
+      }
+    > = {};
     const adminClient = getSupabaseServerClient();
     const checkClient = adminClient ?? (await createSupabaseServerClient());
 
@@ -113,10 +156,28 @@ export async function GET(request: Request) {
       const { count, error } = await checkClient
         .from(tbl)
         .select("*", { count: "exact", head: true });
-      authTablesCheck[tbl] = error
-        ? { accessible: false, error: error.message }
-        : { accessible: true, rowCount: count ?? 0 };
+      if (!error) {
+        authTablesCheck[tbl] = {
+          status: "accessible",
+          accessible: true,
+          rowCount: count ?? 0,
+        };
+      } else if (isMissingTableError(error)) {
+        authTablesCheck[tbl] = {
+          status: "missing_table",
+          accessible: false,
+          error: error.message,
+        };
+      } else {
+        authTablesCheck[tbl] = {
+          status: "error",
+          accessible: false,
+          error: error.message,
+        };
+      }
     }
+
+    const migration0006Required = authTablesCheck.user_roles?.status === "missing_table";
 
     const targetTable =
       requestedTable ||
@@ -127,20 +188,27 @@ export async function GET(request: Request) {
       null;
 
     if (!targetTable) {
+      const isConnected = authHealthRes.ok || authTablesCheck.profiles?.accessible === true;
       return NextResponse.json({
-        ok: schemaRes.ok,
+        ok: isConnected && authHealthRes.ok && authTablesCheck.profiles?.accessible !== false,
         configured: true,
-        connected: schemaRes.ok,
+        connected: isConnected,
         runtime,
         authStorageMode,
         supabaseHost: host,
-        envCheck,
+        envCheck: {
+          ...envCheck,
+          publicKeyStatus,
+        },
         authTablesCheck,
+        migration0006Required,
         discoveredTables,
         tableChecked: null,
-        message: schemaRes.ok
-          ? "Connected to Supabase project, but no public PostgREST tables are currently exposed for anonymous/publishable inspection."
-          : `Unable to reach Supabase REST schema endpoint (HTTP ${schemaRes.status}).`,
+        message: isConnected
+          ? authHealthRes.ok
+            ? "Connected to Supabase Auth and PostgreSQL successfully."
+            : "PostgreSQL is accessible via service role, but public/anon key failed GoTrue health check."
+          : `Unable to reach Supabase Auth health endpoint (HTTP ${authHealthRes.status}).`,
       });
     }
 
@@ -150,18 +218,28 @@ export async function GET(request: Request) {
       .select("*", { count: "exact", head: true });
 
     return NextResponse.json({
-      ok: !error,
+      ok: !error && authTablesCheck.profiles?.accessible !== false,
       configured: true,
       connected: !error,
       runtime,
       authStorageMode,
       supabaseHost: host,
-      envCheck,
+      envCheck: {
+        ...envCheck,
+        publicKeyStatus,
+      },
       authTablesCheck,
+      migration0006Required,
       discoveredTablesCount: discoveredTables.length,
       discoveredTables,
       tableChecked: targetTable,
       rowCount: error ? null : count ?? 0,
+      ...(migration0006Required
+        ? {
+            warning:
+              "public.user_roles does not exist yet; temporary app_metadata.role fallback is active until Migration 0006 is applied.",
+          }
+        : {}),
       ...(error ? { queryError: error.message } : {}),
     });
   } catch (err) {

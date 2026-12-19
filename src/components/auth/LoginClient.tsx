@@ -14,6 +14,7 @@ import {
   Eye,
   EyeOff,
   GraduationCap,
+  Landmark,
   Lock,
   Mail,
   Target,
@@ -24,7 +25,21 @@ import { loginRequest } from "@/lib/api-client";
 import { useYuva } from "@/context/YuvaContext";
 import { BrandLogo } from "@/components/layout/BrandLogo";
 
-export type LoginRoleSlug = "student" | "mentor" | "organiser" | "college" | "recruiter";
+export type LoginRoleSlug =
+  | "student"
+  | "mentor"
+  | "organiser"
+  | "college"
+  | "recruiter"
+  | "government";
+
+const PUBLIC_TAB_SLUGS: LoginRoleSlug[] = [
+  "student",
+  "mentor",
+  "organiser",
+  "college",
+  "recruiter",
+];
 
 const ROLE_LOGIN_CONFIG: Record<
   LoginRoleSlug,
@@ -94,6 +109,18 @@ const ROLE_LOGIN_CONFIG: Record<
     portalHref: "/login/recruiter",
     icon: Building2,
     tabLabel: "Recruiter",
+  },
+  government: {
+    title: "Government Official Login",
+    subtitle:
+      "Access privacy-protected regional skill aggregates and authorised district analytics.",
+    emailLabel: "Official Government Email",
+    emailPlaceholder: "official@department.gov.in",
+    registerLabel: "",
+    registerHref: "",
+    portalHref: "/login/government",
+    icon: Landmark,
+    tabLabel: "Government",
   },
 };
 
@@ -299,7 +326,7 @@ export function LoginClient({
               </Link>
             </div>
             <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
-              {(Object.keys(ROLE_LOGIN_CONFIG) as LoginRoleSlug[]).map((slug) => {
+              {PUBLIC_TAB_SLUGS.map((slug) => {
                 const cfg = ROLE_LOGIN_CONFIG[slug];
                 const Icon = cfg.icon;
                 const active = selectedRole === slug;
@@ -486,20 +513,30 @@ export function LoginClient({
               </button>
             </form>
 
-            <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-5 text-sm">
-              <span className="text-slate-600">Need an account?</span>
-              <Link
-                href={activeCfg.registerHref}
-                className="font-semibold text-[#215ABD] hover:underline"
-              >
-                {activeCfg.registerLabel} →
-              </Link>
-            </div>
+            {activeCfg.registerHref ? (
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-5 text-sm">
+                <span className="text-slate-600">Need an account?</span>
+                <Link
+                  href={activeCfg.registerHref}
+                  className="font-semibold text-[#215ABD] hover:underline"
+                >
+                  {activeCfg.registerLabel} →
+                </Link>
+              </div>
+            ) : (
+              <div className="mt-6 border-t border-slate-100 pt-4 text-xs text-slate-600">
+                Government Official accounts are provisioned by authorised administrators and
+                cannot be created via public registration.
+              </div>
+            )}
           </div>
 
           <p className="mt-4 text-center text-xs text-slate-600">
-            Role verification happens strictly on the server. Authorised Government Officials and
-            Platform Administrators may sign in using their provisioned credentials.
+            Role verification happens strictly on the server. Authorised{" "}
+            <Link href="/login/government" className="font-semibold text-[#215ABD] hover:underline">
+              Government Officials
+            </Link>{" "}
+            and Platform Administrators may sign in using their provisioned credentials.
           </p>
         </div>
       </main>

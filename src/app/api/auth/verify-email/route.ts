@@ -3,6 +3,13 @@ import { getServerSession, verifyActionToken } from "@/lib/server-auth";
 import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
 import { createSupabaseServerClientOrNull } from "@/lib/supabase/server";
 
+function isMissingColumnError(err: { code?: string | null; message?: string | null } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "42703" || code === "PGRST204" || msg.includes("could not find the");
+}
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const code = searchParams.get("code");
@@ -29,13 +36,22 @@ export async function GET(request: Request) {
         );
       }
 
+      const authUserId = data.user.id;
       const email = (data.user.email || "").toLowerCase();
       const sbAdmin = getSupabaseServerClient();
-      if (sbAdmin && email) {
-        await sbAdmin
+      if (sbAdmin && authUserId) {
+        // Target existing profile by UUID (id === auth.users.id); skip cleanly if email_verified column is absent
+        const { error: updErr } = await sbAdmin
           .from("profiles")
-          .update({ email_verified: true, auth_user_id: data.user.id })
-          .eq("email", email);
+          .update({ email_verified: true })
+          .eq("id", authUserId);
+
+        if (updErr && !isMissingColumnError(updErr)) {
+          console.warn("[Auth Verify] Failed updating profiles.email_verified.", {
+            code: updErr.code || undefined,
+            message: updErr.message,
+          });
+        }
       }
 
       return NextResponse.json({

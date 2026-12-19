@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import {
   buildSessionCookieConfig,
@@ -22,71 +21,102 @@ import {
   ForbiddenError,
   handleApiError,
   ServiceUnavailableError,
+  ValidationError,
 } from "@/lib/services/errors";
 import { enforceRateLimit } from "@/lib/services/rate-limit";
 import { RegisterInputSchema } from "@/lib/services/validation";
 import { recordAuditLog } from "@/lib/services/audit-service";
 import type { AuthUser, UserRole } from "@/types/yuva";
 
-function extractMissingColumn(errMessage: string | undefined): string | null {
-  if (!errMessage) return null;
-  const match = errMessage.match(/Could not find the '([a-zA-Z0-9_]+)' column/);
-  return match ? match[1] : null;
+function isMissingTableError(err: { code?: string | null; message?: string | null } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table")
+  );
 }
 
-async function insertOrUpdateNewProfile(
-  dbClient: NonNullable<ReturnType<typeof getSupabaseServerClient>>,
-  authUserId: string | null,
-  payload: Record<string, unknown>,
-  role: UserRole
+function escapeLikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, "\\$&");
+}
+
+function classifySupabaseError(err: {
+  code?: string | null;
+  message?: string | null;
+  details?: string | null;
+  hint?: string | null;
+}): {
+  category: "DNS_OR_NETWORK" | "MISSING_TABLE" | "AUTH_OR_PERMISSION" | "UNKNOWN";
+  publicMessage: string;
+} {
+  const code = String(err.code || "").toUpperCase();
+  const msg = String(err.message || "").toLowerCase();
+  const details = String(err.details || "").toLowerCase();
+
+  if (
+    msg.includes("fetch failed") ||
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("timeout") ||
+    details.includes("enotfound") ||
+    details.includes("dns")
+  ) {
+    return {
+      category: "DNS_OR_NETWORK",
+      publicMessage:
+        "Unable to connect to the production database right now. Please try again shortly.",
+    };
+  }
+
+  if (isMissingTableError(err)) {
+    return {
+      category: "MISSING_TABLE",
+      publicMessage:
+        "The registration database is not initialized yet. Please contact the administrator.",
+    };
+  }
+
+  if (
+    code === "42501" ||
+    code === "PGRST301" ||
+    msg.includes("invalid api key") ||
+    msg.includes("jwt") ||
+    msg.includes("permission denied")
+  ) {
+    return {
+      category: "AUTH_OR_PERMISSION",
+      publicMessage:
+        "Unable to verify account availability due to a database configuration issue. Please contact the administrator.",
+    };
+  }
+
+  return {
+    category: "UNKNOWN",
+    publicMessage:
+      "Unable to verify account availability in the production database. Please try again shortly.",
+  };
+}
+
+function getSafeSupabaseHost(): string {
+  const raw = (process.env["SUPABASE_URL"] || process.env["NEXT_PUBLIC_SUPABASE_URL"])?.trim();
+  if (!raw) return "unset";
+  try {
+    return new URL(raw).host;
+  } catch {
+    return "invalid-url";
+  }
+}
+
+function logAuthRegister(
+  level: "info" | "warn" | "error",
+  msg: string,
+  meta?: Record<string, unknown>
 ) {
-  // Strip unknown columns automatically (supports both legacy full_name/phone/education and 0001 name/mobile schemas)
-  const workingPayload: Record<string, unknown> = { ...payload };
-  const targetId = String(workingPayload.id);
-
-  // If a Supabase Auth trigger (e.g. on_auth_user_created) already created a skeleton row
-  // for this BRAND-NEW authUserId, update that exact row instead of failing with 23505.
-  let existingTriggerRow = false;
-  if (authUserId) {
-    const { data: byId } = await dbClient
-      .from("profiles")
-      .select("id")
-      .eq("id", authUserId)
-      .maybeSingle();
-    if (byId) {
-      existingTriggerRow = true;
-    }
-  }
-
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const res = existingTriggerRow
-      ? await dbClient
-          .from("profiles")
-          .update(workingPayload)
-          .eq("id", targetId)
-      : await dbClient.from("profiles").insert(workingPayload);
-
-    if (!res.error) {
-      return { error: null };
-    }
-
-    const missingCol = extractMissingColumn(res.error.message);
-    if (res.error.code === "PGRST204" && missingCol && missingCol in workingPayload) {
-      logAuthRegister("warn", "Retrying profiles write without absent column.", {
-        column: missingCol,
-        role,
-      });
-      delete workingPayload[missingCol];
-      continue;
-    }
-
-    return { error: res.error };
-  }
-
-  return { error: { code: "SCHEMA_RETRY_EXHAUSTED", message: "Could not align profile columns." } };
-}
-
-function logAuthRegister(level: "info" | "warn" | "error", msg: string, meta?: Record<string, unknown>) {
   const safeMeta = meta ? ` ${JSON.stringify(meta)}` : "";
   if (level === "error") console.error(`[Auth Register] ${msg}${safeMeta}`);
   else if (level === "warn") console.warn(`[Auth Register] ${msg}${safeMeta}`);
@@ -112,6 +142,7 @@ export async function POST(request: Request) {
     const json = await request.json();
     const parsed = RegisterInputSchema.parse(json);
 
+    // Strictly block public self-registration for privileged roles
     if (!PUBLIC_REGISTER_ROLES.includes(parsed.accountType)) {
       await recordAuditLog({
         actorId: parsed.email.toLowerCase(),
@@ -126,6 +157,7 @@ export async function POST(request: Request) {
     }
 
     const normalizedEmail = parsed.email.trim().toLowerCase();
+    const fullName = parsed.name.trim();
     const role = parsed.accountType as UserRole;
     const resolvedOrganisation =
       parsed.collegeName?.trim() ||
@@ -140,6 +172,9 @@ export async function POST(request: Request) {
       role === "student" && parsed.careerInterest
         ? `${parsed.course || "Student"} learner (${parsed.department || "General"}) exploring ${parsed.careerInterest}.`
         : "";
+    const educationSummary =
+      [parsed.course, parsed.department, parsed.collegeName].filter(Boolean).join(" • ") ||
+      resolvedOrganisation;
 
     let createdUser: AuthUser | null = null;
     let passwordSalt = "";
@@ -151,7 +186,7 @@ export async function POST(request: Request) {
       const sbServer = await createSupabaseServerClientOrNull();
       const dbClient = sbAdmin ?? sbServer;
 
-      if (!dbClient) {
+      if (!dbClient || !sbServer) {
         logAuthRegister("error", "Supabase client could not be initialized despite configured env.");
         throw new ServiceUnavailableError(
           "Registration is temporarily unavailable because the database client could not be initialized."
@@ -165,37 +200,145 @@ export async function POST(request: Request) {
         );
       }
 
-      // 1. Check existing account before creating anything (never overwrite or reset existing users)
+      const supabaseHost = getSafeSupabaseHost();
+
+      // 1. Check account availability against existing live columns (`email` and `phone`)
       if (sbAdmin) {
-        const { data: existingProfile, error: existingErr } = await sbAdmin
+        const { data: existingByEmail, error: emailErr } = await sbAdmin
           .from("profiles")
           .select("id")
-          .eq("email", normalizedEmail)
-          .maybeSingle();
+          .ilike("email", escapeLikePattern(normalizedEmail))
+          .limit(1);
 
-        if (existingErr) {
-          logAuthRegister("error", "Failed checking existing profile in Supabase.", {
-            code: existingErr.code,
-            message: existingErr.message,
+        if (emailErr) {
+          const classified = classifySupabaseError(emailErr);
+          logAuthRegister("error", "Failed checking email availability in Supabase profiles.", {
+            category: classified.category,
+            supabaseHost,
+            code: emailErr.code || undefined,
+            message: emailErr.message,
+            details: emailErr.details || undefined,
+            hint: emailErr.hint || undefined,
           });
-          throw new ServiceUnavailableError(
-            "Unable to verify account availability in the production database. Please try again shortly."
-          );
+          throw new ServiceUnavailableError(classified.publicMessage);
         }
 
-        if (existingProfile) {
+        if (Array.isArray(existingByEmail) && existingByEmail.length > 0) {
           throw new ConflictError("An account with this email address already exists.");
+        }
+
+        const cleanDigits = parsed.mobile.replace(/^\+91/, "").trim();
+        const phoneCandidates = Array.from(
+          new Set([parsed.mobile.trim(), cleanDigits, `+91${cleanDigits}`].filter(Boolean))
+        );
+
+        const { data: existingByPhone, error: phoneErr } = await sbAdmin
+          .from("profiles")
+          .select("id")
+          .in("phone", phoneCandidates)
+          .limit(1);
+
+        if (phoneErr) {
+          const classified = classifySupabaseError(phoneErr);
+          logAuthRegister("error", "Failed checking phone availability in Supabase profiles.", {
+            category: classified.category,
+            supabaseHost,
+            code: phoneErr.code || undefined,
+            message: phoneErr.message,
+            details: phoneErr.details || undefined,
+            hint: phoneErr.hint || undefined,
+          });
+          throw new ServiceUnavailableError(classified.publicMessage);
+        }
+
+        if (Array.isArray(existingByPhone) && existingByPhone.length > 0) {
+          throw new ConflictError("An account with this mobile number already exists.");
         }
       }
 
-      // 2. Hash password once using existing scrypt scheme
-      const hashed = hashPasswordWithSalt(parsed.password);
-      passwordSalt = hashed.salt;
-      passwordHash = hashed.hash;
+      // 2. Create Supabase Auth user.
+      //    - When SUPABASE_REQUIRE_EMAIL_VERIFIED=true, use signUp() so Supabase sends a confirmation email.
+      //    - Otherwise, when sbAdmin is available, use admin.createUser({ email_confirm: true }) to avoid
+      //      Supabase free-tier SMTP rate limits (HTTP 429 over_email_send_rate_limit) while still creating
+      //      a real bcrypt-hashed user inside Supabase Auth (auth.users).
+      const requireEmailVerified = process.env.SUPABASE_REQUIRE_EMAIL_VERIFIED === "true";
+      const userMetadata = {
+        full_name: fullName,
+        name: fullName,
+        phone: parsed.mobile.trim(),
+        education: educationSummary,
+        role,
+        organisation: resolvedOrganisation,
+        state: resolvedState,
+        district: resolvedDistrict || "",
+        college_id: parsed.collegeId || null,
+        college_name: parsed.collegeName || null,
+      };
 
-      // 3. Create Supabase Auth user (respects Supabase email confirmation setting)
-      let authUserId: string | null = null;
-      if (sbServer) {
+      let authUser: {
+        id: string;
+        app_metadata?: Record<string, unknown>;
+        identities?: Array<unknown>;
+      } | null = null;
+
+      if (!requireEmailVerified && sbAdmin) {
+        const adminCreateRes = await Promise.race([
+          sbAdmin.auth.admin.createUser({
+            email: normalizedEmail,
+            password: parsed.password,
+            email_confirm: true,
+            user_metadata: userMetadata,
+            app_metadata: { role },
+          }),
+          new Promise<{ data: null; error: { message: string; code?: string; status?: number } }>(
+            (resolve) =>
+              setTimeout(
+                () => resolve({ data: null, error: { message: "timeout", code: "ETIMEDOUT" } }),
+                8000
+              )
+          ),
+        ]);
+
+        if (adminCreateRes.error) {
+          const code = String(adminCreateRes.error.code || "").toLowerCase();
+          const msg = String(adminCreateRes.error.message || "").toLowerCase();
+          logAuthRegister("error", "Supabase admin.createUser failed.", {
+            supabaseHost,
+            code: adminCreateRes.error.code || adminCreateRes.error.status || "CREATE_USER_ERROR",
+            message: adminCreateRes.error.message,
+          });
+          if (
+            code === "email_exists" ||
+            code === "user_already_exists" ||
+            msg.includes("already been registered") ||
+            msg.includes("already registered") ||
+            msg.includes("already exists")
+          ) {
+            throw new ConflictError("An account with this email address already exists.");
+          }
+          if (code === "email_address_invalid" || msg.includes("invalid email")) {
+            throw new ValidationError("Please enter a valid email address.");
+          }
+          if (code === "weak_password" || msg.includes("password")) {
+            throw new ValidationError(
+              adminCreateRes.error.message || "Please choose a stronger password."
+            );
+          }
+          throw new ServiceUnavailableError(
+            "Unable to create your account in the authentication service right now. Please try again shortly."
+          );
+        }
+
+        if (!adminCreateRes.data?.user?.id) {
+          logAuthRegister("error", "Supabase admin.createUser returned no user UUID.");
+          throw new ServiceUnavailableError(
+            "Unable to create your account in the authentication service right now. Please try again shortly."
+          );
+        }
+
+        authUser = adminCreateRes.data.user;
+        requiresEmailVerification = false;
+      } else {
         const origin = getRequestOrigin(request);
         const signUpResult = await Promise.race([
           sbServer.auth.signUp({
@@ -203,16 +346,7 @@ export async function POST(request: Request) {
             password: parsed.password,
             options: {
               emailRedirectTo: `${origin}/verify-email`,
-              data: {
-                name: parsed.name.trim(),
-                full_name: parsed.name.trim(),
-                role,
-                organisation: resolvedOrganisation,
-                state: resolvedState,
-                district: resolvedDistrict || "",
-                college_id: parsed.collegeId || null,
-                college_name: parsed.collegeName || null,
-              },
+              data: userMetadata,
             },
           }),
           new Promise<{ data: null; error: { message: string; code?: string; status?: number } }>(
@@ -225,77 +359,107 @@ export async function POST(request: Request) {
         ]);
 
         if (signUpResult.error) {
-          const msg = (signUpResult.error.message || "").toLowerCase();
+          const code = String(signUpResult.error.code || "").toLowerCase();
+          const msg = String(signUpResult.error.message || "").toLowerCase();
           logAuthRegister("error", "Supabase Auth signUp failed.", {
+            supabaseHost,
             code: signUpResult.error.code || signUpResult.error.status || "SIGNUP_ERROR",
+            status: signUpResult.error.status || undefined,
             message: signUpResult.error.message,
           });
-          if (msg.includes("already registered") || msg.includes("already exists")) {
+          if (
+            code === "user_already_exists" ||
+            code === "email_exists" ||
+            msg.includes("already registered") ||
+            msg.includes("already exists")
+          ) {
             throw new ConflictError("An account with this email address already exists.");
           }
-          if (msg.includes("rate limit")) {
+          if (code === "email_address_invalid" || msg.includes("invalid email")) {
+            throw new ValidationError("Please enter a valid email address.");
+          }
+          if (code === "weak_password") {
+            throw new ValidationError(
+              signUpResult.error.message || "Please choose a stronger password."
+            );
+          }
+          if (
+            code === "over_email_send_rate_limit" ||
+            signUpResult.error.status === 429 ||
+            msg.includes("rate limit")
+          ) {
             throw new ServiceUnavailableError(
               "Email verification rate limit reached. Please wait a few minutes and try again."
             );
           }
-          if (isProductionServerless()) {
-            throw new ServiceUnavailableError(
-              "Unable to create your account in the authentication service right now. Please try again shortly."
-            );
-          }
-        } else if (signUpResult.data?.user) {
-          authUserId = signUpResult.data.user.id;
-          // Supabase returns empty identities when email already exists with confirmation enabled
-          if (
-            Array.isArray(signUpResult.data.user.identities) &&
-            signUpResult.data.user.identities.length === 0
-          ) {
-            throw new ConflictError("An account with this email address already exists.");
-          }
-          requiresEmailVerification = !signUpResult.data.session;
+          throw new ServiceUnavailableError(
+            "Unable to create your account in the authentication service right now. Please try again shortly."
+          );
         }
+
+        const suUser = signUpResult.data?.user;
+        if (!suUser?.id) {
+          logAuthRegister("error", "Supabase Auth signUp returned no user UUID.");
+          throw new ServiceUnavailableError(
+            "Unable to create your account in the authentication service right now. Please try again shortly."
+          );
+        }
+
+        // Supabase returns empty identities when the email already exists with confirmation enabled
+        if (Array.isArray(suUser.identities) && suUser.identities.length === 0) {
+          throw new ConflictError("An account with this email address already exists.");
+        }
+
+        authUser = suUser;
+        requiresEmailVerification = !signUpResult.data?.session;
       }
 
-      // Reuse authUserId (valid UUID) as profiles.id so BOTH `UUID REFERENCES auth.users(id)` and `TEXT` schemas work
-      const profileId = authUserId || crypto.randomUUID();
-      const educationSummary =
-        [parsed.course, parsed.department, parsed.collegeName].filter(Boolean).join(" • ") ||
-        resolvedOrganisation;
+      const authUserId = authUser.id;
 
-      // 4. Insert (or update skeleton trigger row for this brand-new authUserId) with exact scrypt hash
-      const { error: profileErr } = await insertOrUpdateNewProfile(
-        dbClient,
-        authUserId,
-        {
-          id: profileId,
-          auth_user_id: authUserId,
-          email: normalizedEmail,
-          name: parsed.name.trim(),
-          full_name: parsed.name.trim(),
-          mobile: parsed.mobile.trim(),
-          phone: parsed.mobile.trim(),
-          education: educationSummary,
-          password_salt: passwordSalt,
-          password_hash: passwordHash,
-          bio: resolvedBio,
-          location: resolvedLocation,
-          institution: resolvedOrganisation,
-          district: resolvedDistrict,
-          state: resolvedState,
-          role,
-          approved: true,
-          email_verified: !requiresEmailVerification,
-        },
-        role
-      );
+      // 3. Persist ONLY the live public.profiles columns using the exact Supabase Auth UUID as id.
+      //    If an Auth trigger created a skeleton row for this brand-new authUserId, update that row (omitting id).
+      const { data: existingTriggerRows, error: triggerCheckErr } = await dbClient
+        .from("profiles")
+        .select("id")
+        .eq("id", authUserId)
+        .limit(1);
 
-      if (profileErr) {
-        logAuthRegister("error", "Supabase profiles insert failed.", {
-          code: profileErr.code,
-          message: profileErr.message,
+      if (triggerCheckErr) {
+        const classified = classifySupabaseError(triggerCheckErr);
+        logAuthRegister("error", "Failed checking profile row after Auth signUp.", {
+          category: classified.category,
+          supabaseHost,
+          code: triggerCheckErr.code || undefined,
+          message: triggerCheckErr.message,
+        });
+        throw new ServiceUnavailableError(
+          "Account could not be initialized in the production database. Please try again shortly."
+        );
+      }
+
+      const profileFields = {
+        full_name: fullName,
+        email: normalizedEmail,
+        phone: parsed.mobile.trim(),
+        education: educationSummary,
+      };
+
+      const hasTriggerRow = Array.isArray(existingTriggerRows) && existingTriggerRows.length > 0;
+      const profileRes = hasTriggerRow
+        ? await dbClient.from("profiles").update(profileFields).eq("id", authUserId)
+        : await dbClient.from("profiles").insert({ id: authUserId, ...profileFields });
+
+      if (profileRes.error) {
+        logAuthRegister("error", "Supabase profiles write failed.", {
+          supabaseHost,
+          operation: hasTriggerRow ? "update" : "insert",
+          code: profileRes.error.code || undefined,
+          message: profileRes.error.message,
+          details: profileRes.error.details || undefined,
+          hint: profileRes.error.hint || undefined,
           role,
         });
-        if (profileErr.code === "23505") {
+        if (profileRes.error.code === "23505") {
           throw new ConflictError("An account with this email address already exists.");
         }
         throw new ServiceUnavailableError(
@@ -303,112 +467,79 @@ export async function POST(request: Request) {
         );
       }
 
-      // 5. Insert role row (strictly verified so Mentor/Organiser/College/Recruiter never downgrade to student)
+      // 4. Write authoritative role to public.user_roles; if Migration 0006 has not been run yet
+      //    (42P01 / PGRST205), fall back temporarily to server-only app_metadata.role (public roles only).
+      let roleStorage: "user_roles" | "app_metadata_fallback" = "user_roles";
       const { error: roleErr } = await dbClient.from("user_roles").insert({
-        id: `ur-${profileId}-${role}`,
-        profile_id: profileId,
+        id: `ur-${authUserId}-${role}`,
+        profile_id: authUserId,
         role,
         assigned_by: "public-register",
       });
 
       if (roleErr) {
-        logAuthRegister("error", "Supabase user_roles insert failed.", {
-          code: roleErr.code,
-          message: roleErr.message,
-          profileId,
-          role,
-        });
-        if (roleErr.code !== "23505") {
+        if (isMissingTableError(roleErr)) {
+          logAuthRegister(
+            "warn",
+            "public.user_roles table not found; applying temporary app_metadata.role fallback until Migration 0006 is executed.",
+            { code: roleErr.code || undefined, role }
+          );
+
+          if (!PUBLIC_REGISTER_ROLES.includes(role)) {
+            throw new ForbiddenError("Role cannot be assigned via public registration.");
+          }
+
+          if (!sbAdmin) {
+            logAuthRegister(
+              "error",
+              "Cannot store temporary app_metadata.role fallback without SUPABASE_SERVICE_ROLE_KEY."
+            );
+            throw new ServiceUnavailableError(
+              "Account role could not be saved because the database migration has not been applied yet."
+            );
+          }
+
+          const { error: metaErr } = await sbAdmin.auth.admin.updateUserById(authUserId, {
+            app_metadata: {
+              ...(authUser.app_metadata || {}),
+              role,
+            },
+          });
+
+          if (metaErr) {
+            logAuthRegister("error", "Failed writing temporary app_metadata.role fallback.", {
+              message: metaErr.message,
+              role,
+            });
+            throw new ServiceUnavailableError(
+              "Account role could not be saved right now. Please try again shortly."
+            );
+          }
+          roleStorage = "app_metadata_fallback";
+        } else if (roleErr.code !== "23505") {
+          logAuthRegister("error", "Supabase user_roles insert failed.", {
+            code: roleErr.code || undefined,
+            message: roleErr.message,
+            details: roleErr.details || undefined,
+            profileId: authUserId,
+            role,
+          });
           throw new ServiceUnavailableError(
             "Account role could not be saved to the production database. Please try again or contact support."
           );
         }
       }
 
-      // 6. Best-effort role starter rows in Supabase (non-fatal)
-      if (sbAdmin) {
-        try {
-          if (role === "student") {
-            await sbAdmin.from("career_goals").insert({
-              id: newId("cg"),
-              student_id: profileId,
-              goal_title: parsed.careerInterest || "Full-Stack Product Engineer",
-              interest_area: parsed.department || "Civic & Public Digital Systems",
-              is_active: true,
-            });
-            await sbAdmin.from("evidence_shares").insert({
-              id: newId("es"),
-              student_id: profileId,
-            });
-            await sbAdmin.from("resumes").insert({
-              id: newId("res"),
-              student_id: profileId,
-              full_name: parsed.name.trim(),
-              headline: [parsed.course, parsed.department, parsed.collegeName]
-                .filter(Boolean)
-                .join(" • "),
-              email: normalizedEmail,
-              phone: parsed.mobile.trim(),
-              location: resolvedLocation,
-              summary: parsed.careerInterest
-                ? `Student pursuing ${parsed.course || "studies"} focused on ${parsed.careerInterest}.`
-                : "",
-              education_json: [
-                {
-                  id: newId("edu"),
-                  institution: parsed.collegeName || resolvedOrganisation,
-                  degree:
-                    [parsed.course, parsed.department].filter(Boolean).join(" — ") ||
-                    "Undergraduate Programme",
-                  year: parsed.graduationYear
-                    ? `Expected ${parsed.graduationYear}`
-                    : parsed.yearOfStudy || "",
-                  grade: "",
-                  location: parsed.collegeLocation || resolvedLocation,
-                  affiliation: parsed.collegeAffiliation || "",
-                },
-              ],
-              skills_json: [],
-              projects_json: [],
-              experience_json: [],
-              certifications_json: [],
-              privacy_json: {
-                showEmail: true,
-                showPhone: false,
-                showGrades: true,
-                allowRecruiterDownload: true,
-              },
-            });
-          } else if (["recruiter", "organiser", "college"].includes(role)) {
-            const orgTypeMap: Record<string, string> = {
-              recruiter: parsed.industry || "Employer / Business",
-              organiser: parsed.orgType || "Event / Competition Organiser",
-              college: "Higher Education Institution",
-            };
-            await sbAdmin.from("organisations").upsert(
-              {
-                id: newId("org"),
-                name: resolvedOrganisation,
-                org_type: orgTypeMap[role] || "Organisation",
-                domain: parsed.website || "",
-                district: resolvedDistrict,
-                state: resolvedState,
-                verification_status: "Pending",
-              },
-              { onConflict: "name", ignoreDuplicates: true }
-            );
-          }
-        } catch (starterErr) {
-          logAuthRegister("warn", "Optional starter row creation failed in Supabase.", {
-            role,
-            message: starterErr instanceof Error ? starterErr.message : String(starterErr),
-          });
-        }
+      // Compute local-only scrypt hash strictly for offline local dev mirror (never sent to live profiles table)
+      if (!isProductionServerless()) {
+        const hashed = hashPasswordWithSalt(parsed.password);
+        passwordSalt = hashed.salt;
+        passwordHash = hashed.hash;
       }
 
       createdUser = {
-        id: profileId,
-        name: parsed.name.trim(),
+        id: authUserId,
+        name: fullName,
         email: normalizedEmail,
         role,
         organisation: resolvedOrganisation,
@@ -418,17 +549,17 @@ export async function POST(request: Request) {
       };
 
       logAuthRegister("info", "Account created in Supabase.", {
-        profileId,
+        profileId: authUserId,
         role,
+        roleStorage,
         requiresEmailVerification,
-        hasAuthUser: Boolean(authUserId),
       });
 
       // Mirror into local dev cache ONLY outside serverless production
       if (!isProductionServerless()) {
         cacheAuthenticatedAccount({
-          id: profileId,
-          name: createdUser.name,
+          id: authUserId,
+          name: fullName,
           email: normalizedEmail,
           mobile: parsed.mobile.trim(),
           role,
@@ -443,7 +574,7 @@ export async function POST(request: Request) {
     } else {
       // Local development / explicit ALLOW_EPHEMERAL_AUTH=true mode
       const localCreated = registerPublicAccount({
-        name: parsed.name,
+        name: fullName,
         email: normalizedEmail,
         mobile: parsed.mobile,
         password: parsed.password,

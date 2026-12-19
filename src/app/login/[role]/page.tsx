@@ -8,6 +8,7 @@ const VALID_ROLE_SLUGS: LoginRoleSlug[] = [
   "organiser",
   "college",
   "recruiter",
+  "government",
 ];
 
 export function generateStaticParams() {
