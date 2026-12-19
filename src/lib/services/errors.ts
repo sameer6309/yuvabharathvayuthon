@@ -50,6 +50,12 @@ export class RateLimitError extends AppError {
   }
 }
 
+export class ServiceUnavailableError extends AppError {
+  constructor(message = "Service is temporarily unavailable.") {
+    super(message, 503, "SERVICE_UNAVAILABLE");
+  }
+}
+
 export function handleApiError(err: unknown) {
   if (err instanceof AppError) {
     return NextResponse.json(

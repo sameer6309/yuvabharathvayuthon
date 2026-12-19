@@ -11,3 +11,5 @@ data/auth-store.json
 yuva bharath/
 yuva bharath 2/
 yuva-bharath 1/
+
+data/*.sqlite

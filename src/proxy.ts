@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
+  buildClearSessionCookieOptions,
   ROLE_PORTAL_MAP,
   SESSION_COOKIE_NAME,
   verifySessionToken,
@@ -35,14 +36,14 @@ export function proxy(request: NextRequest) {
         const expUrl = new URL("/session-expired", request.url);
         expUrl.searchParams.set("next", pathname);
         const res = NextResponse.redirect(expUrl);
-        res.cookies.delete(SESSION_COOKIE_NAME);
+        res.cookies.set(SESSION_COOKIE_NAME, "", buildClearSessionCookieOptions(request));
         return res;
       }
       const loginUrl = new URL("/login", request.url);
       loginUrl.searchParams.set("next", pathname);
       const res = NextResponse.redirect(loginUrl);
       if (token) {
-        res.cookies.delete(SESSION_COOKIE_NAME);
+        res.cookies.set(SESSION_COOKIE_NAME, "", buildClearSessionCookieOptions(request));
       }
       return res;
     }

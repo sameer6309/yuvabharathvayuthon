@@ -3,10 +3,17 @@ import { createServerClient } from "@supabase/ssr";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 export function getSupabasePublicEnv(): { url: string | undefined; key: string | undefined } {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  // Use dynamic env reference so Next.js/Turbopack reads live runtime env vars on the server
+  // instead of freezing a build-time NEXT_PUBLIC_* value from .env.local.
+  const env = process.env;
+  const url = (env["SUPABASE_URL"] || env["NEXT_PUBLIC_SUPABASE_URL"])?.trim() || undefined;
   const key =
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
+    (
+      env["SUPABASE_PUBLISHABLE_KEY"] ||
+      env["NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"] ||
+      env["SUPABASE_ANON_KEY"] ||
+      env["NEXT_PUBLIC_SUPABASE_ANON_KEY"]
+    )?.trim() || undefined;
   return { url, key };
 }
 

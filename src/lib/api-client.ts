@@ -137,9 +137,13 @@ export async function resetPasswordRequest(payload: {
 }
 
 export async function checkEmailVerification(
-  token?: string
+  token?: string,
+  code?: string
 ): Promise<ApiResult<{ verified: boolean; email?: string; message: string }>> {
-  const q = token ? `?token=${encodeURIComponent(token)}` : "";
+  const params = new URLSearchParams();
+  if (code) params.set("code", code);
+  if (token) params.set("token", token);
+  const q = params.toString() ? `?${params.toString()}` : "";
   return apiRequest(`/api/auth/verify-email${q}`, { method: "GET" });
 }
 

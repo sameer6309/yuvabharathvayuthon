@@ -94,8 +94,15 @@ const SECRET_FILE = path.join(DATA_DIR, "auth-secret.key");
 
 declare global {
   var __yuvaAuthSecret: string | undefined;
+  var __yuvaAuthSecretWarned: boolean | undefined;
   var __yuvaAuthAccounts: Map<string, StoredAccount> | undefined;
   var __yuvaRevokedTokens: RevokedTokenEntry[] | undefined;
+}
+
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+  );
 }
 
 function ensureDataDir() {
@@ -119,6 +126,12 @@ function getSigningSecret(): string {
       .createHmac("sha256", "yuva-bharath-session-signing-v1")
       .update(serviceKey)
       .digest("hex");
+  }
+  if (isServerlessRuntime() && !globalThis.__yuvaAuthSecretWarned) {
+    globalThis.__yuvaAuthSecretWarned = true;
+    console.error(
+      "[Auth WARN] Neither AUTH_SECRET (min 16 chars) nor SUPABASE_SERVICE_ROLE_KEY is configured in serverless production. Session cookies will not remain valid across serverless instances or cold starts."
+    );
   }
   if (globalThis.__yuvaAuthSecret) {
     return globalThis.__yuvaAuthSecret;
@@ -147,6 +160,40 @@ function hashPassword(password: string, salt?: string): { salt: string; hash: st
   const usedSalt = salt || crypto.randomBytes(16).toString("hex");
   const derived = crypto.scryptSync(password, usedSalt, 64).toString("hex");
   return { salt: usedSalt, hash: derived };
+}
+
+export function hashPasswordWithSalt(
+  password: string,
+  salt?: string
+): { salt: string; hash: string } {
+  return hashPassword(password, salt);
+}
+
+function isTokenRevoked(jti: string): boolean {
+  const now = Date.now();
+  if (Array.isArray(globalThis.__yuvaRevokedTokens)) {
+    return globalThis.__yuvaRevokedTokens.some((r) => r && r.jti === jti && r.exp > now);
+  }
+  // On serverless hosts, do not touch /tmp or trigger scrypt seeding during cookie verification
+  if (isServerlessRuntime()) {
+    globalThis.__yuvaRevokedTokens = [];
+    return false;
+  }
+  try {
+    if (fs.existsSync(STORE_FILE)) {
+      const raw = fs.readFileSync(STORE_FILE, "utf8");
+      const parsed = JSON.parse(raw) as Partial<AuthStoreDisk>;
+      const list = Array.isArray(parsed.revokedTokens)
+        ? parsed.revokedTokens.filter((r) => r && r.jti && r.exp > now)
+        : [];
+      globalThis.__yuvaRevokedTokens = list;
+      return list.some((r) => r.jti === jti);
+    }
+  } catch {
+    // Ignore read error
+  }
+  globalThis.__yuvaRevokedTokens = [];
+  return false;
 }
 
 function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
@@ -392,8 +439,7 @@ export function verifySessionToken(
     if (Date.now() > parsed.exp) {
       return { valid: false, reason: "expired" };
     }
-    const { revokedTokens } = readAuthStore();
-    if (revokedTokens.some((r) => r.jti === parsed.jti)) {
+    if (isTokenRevoked(parsed.jti)) {
       return { valid: false, reason: "revoked" };
     }
     return { valid: true, payload: parsed };
@@ -406,10 +452,19 @@ export function revokeSessionToken(token: string | undefined): void {
   if (!token) return;
   const check = verifySessionToken(token);
   if (!check.valid) return;
-  const { accounts, revokedTokens } = readAuthStore();
-  if (!revokedTokens.some((r) => r.jti === check.payload.jti)) {
-    revokedTokens.push({ jti: check.payload.jti, exp: check.payload.exp });
-    writeAuthStore(accounts, revokedTokens);
+  const list = Array.isArray(globalThis.__yuvaRevokedTokens)
+    ? globalThis.__yuvaRevokedTokens
+    : [];
+  if (!list.some((r) => r.jti === check.payload.jti)) {
+    list.push({ jti: check.payload.jti, exp: check.payload.exp });
+    globalThis.__yuvaRevokedTokens = list;
+  }
+  if (!isServerlessRuntime()) {
+    const { accounts, revokedTokens } = readAuthStore();
+    if (!revokedTokens.some((r) => r.jti === check.payload.jti)) {
+      revokedTokens.push({ jti: check.payload.jti, exp: check.payload.exp });
+      writeAuthStore(accounts, revokedTokens);
+    }
   }
 }
 
@@ -575,6 +630,8 @@ export async function getServerSession(): Promise<
 
 export function isSecureCookieRequest(request?: Request): boolean {
   if (process.env.AUTH_COOKIE_SECURE === "true") return true;
+  if (process.env.AUTH_COOKIE_SECURE === "false" && !process.env.VERCEL) return false;
+  if (process.env.VERCEL === "1" || process.env.VERCEL === "true") return true;
   if (!request) return false;
   const proto = request.headers.get("x-forwarded-proto");
   if (proto) return proto.split(",")[0].trim() === "https";
@@ -583,6 +640,16 @@ export function isSecureCookieRequest(request?: Request): boolean {
   } catch {
     return false;
   }
+}
+
+export function buildClearSessionCookieOptions(request?: Request) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    path: "/",
+    secure: isSecureCookieRequest(request),
+    maxAge: 0,
+  };
 }
 
 export function buildSessionCookieConfig(
@@ -621,7 +688,7 @@ export function buildSessionCookieConfig(
 export function resetAccountPasswordWithToken(input: {
   email: string;
   newPassword: string;
-}): { ok: true } | { ok: false; error: string } {
+}): { ok: true; salt: string; hash: string } | { ok: false; error: string } {
   const { accounts, revokedTokens } = readAuthStore();
   const key = input.email.trim().toLowerCase();
   const account = accounts.get(key);
@@ -638,7 +705,7 @@ export function resetAccountPasswordWithToken(input: {
     passwordHash: hash,
   });
   writeAuthStore(accounts, revokedTokens);
-  return { ok: true };
+  return { ok: true, salt, hash };
 }
 
 export function updateAccountRoleInStore(profileId: string, role: UserRole): boolean {

@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import {
+  buildClearSessionCookieOptions,
   getServerSession,
-  isSecureCookieRequest,
   revokeSessionToken,
   SESSION_COOKIE_NAME,
 } from "@/lib/server-auth";
 import { execute } from "@/lib/db";
+import { isProductionServerless } from "@/lib/supabase";
 import { recordAuditLog } from "@/lib/services/audit-service";
 
 export async function POST(request: Request) {
@@ -15,7 +16,7 @@ export async function POST(request: Request) {
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   revokeSessionToken(token);
 
-  if (session.authenticated) {
+  if (session.authenticated && !isProductionServerless()) {
     try {
       await execute(
         `INSERT OR IGNORE INTO revoked_tokens (jti, exp) VALUES (?, ?)`,
@@ -34,12 +35,6 @@ export async function POST(request: Request) {
   }
 
   const response = NextResponse.json({ ok: true, message: "Signed out successfully." });
-  response.cookies.set(SESSION_COOKIE_NAME, "", {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    secure: isSecureCookieRequest(request),
-    maxAge: 0,
-  });
+  response.cookies.set(SESSION_COOKIE_NAME, "", buildClearSessionCookieOptions(request));
   return response;
 }

@@ -1,10 +1,60 @@
 import { NextResponse } from "next/server";
 import { getServerSession, verifyActionToken } from "@/lib/server-auth";
+import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
+import { createSupabaseServerClientOrNull } from "@/lib/supabase/server";
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
+  const code = searchParams.get("code");
   const token = searchParams.get("token");
 
+  // 1. Handle Supabase Auth PKCE email confirmation callback (?code=...)
+  if (code && isSupabaseConfigured()) {
+    try {
+      const supabase = await createSupabaseServerClientOrNull();
+      if (!supabase) {
+        return NextResponse.json(
+          { verified: false, message: "Supabase Auth client is not configured." },
+          { status: 503 }
+        );
+      }
+      const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+      if (error || !data?.user) {
+        return NextResponse.json(
+          {
+            verified: false,
+            message: error?.message || "Email verification link is invalid or expired.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const email = (data.user.email || "").toLowerCase();
+      const sbAdmin = getSupabaseServerClient();
+      if (sbAdmin && email) {
+        await sbAdmin
+          .from("profiles")
+          .update({ email_verified: true, auth_user_id: data.user.id })
+          .eq("email", email);
+      }
+
+      return NextResponse.json({
+        verified: true,
+        email,
+        message: "Email verified successfully! You can now sign in to your portal.",
+      });
+    } catch (err) {
+      console.error("[Auth Verify] Supabase code exchange failed.", {
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return NextResponse.json(
+        { verified: false, message: "Unable to complete email verification." },
+        { status: 500 }
+      );
+    }
+  }
+
+  // 2. Handle signed app-level verification token
   if (token) {
     const check = verifyActionToken(token, "verify");
     if (!check.valid) {
@@ -20,6 +70,7 @@ export async function GET(request: Request) {
     });
   }
 
+  // 3. Fallback: inspect current server session
   const session = await getServerSession();
   if (!session.authenticated) {
     return NextResponse.json(

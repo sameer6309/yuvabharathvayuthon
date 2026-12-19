@@ -10,25 +10,27 @@ import { BrandLogo } from "@/components/layout/BrandLogo";
 function VerifyEmailStatusContent() {
   const searchParams = useSearchParams();
   const token = searchParams.get("token") || undefined;
+  const code = searchParams.get("code") || undefined;
+  const pendingEmail = searchParams.get("email") || undefined;
 
   const [loading, setLoading] = useState(true);
   const [verified, setVerified] = useState(false);
-  const [email, setEmail] = useState<string | undefined>(undefined);
+  const [email, setEmail] = useState<string | undefined>(pendingEmail);
   const [message, setMessage] = useState("");
 
   useEffect(() => {
     let active = true;
-    void checkEmailVerification(token).then((res) => {
+    void checkEmailVerification(token, code).then((res) => {
       if (!active) return;
       setVerified(Boolean(res.data?.verified));
-      setEmail(res.data?.email);
+      setEmail(res.data?.email || pendingEmail);
       setMessage(res.data?.message || res.error || "Verification status unavailable.");
       setLoading(false);
     });
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, code, pendingEmail]);
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#F5F8FC] px-4 py-12">
