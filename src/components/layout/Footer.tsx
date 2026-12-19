@@ -13,8 +13,8 @@ export function Footer() {
               A skills-first, consent-controlled career intelligence platform connecting students,
               mentors, colleges, competition organisers, and employers across India.
             </p>
-            <p className="mt-3 inline-block rounded-md border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-xs text-amber-200">
-              Pilot Platform — Sample vacancies and directory placeholders are labelled clearly as Demo Data.
+            <p className="mt-3 inline-block rounded-md border border-teal-400/30 bg-teal-400/10 px-2.5 py-1 text-xs text-teal-100">
+              Verified Opportunities — Direct Apply redirects directly to official application portals.
             </p>
           </div>
 

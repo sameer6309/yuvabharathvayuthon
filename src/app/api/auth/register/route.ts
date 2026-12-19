@@ -127,10 +127,10 @@ export async function POST(request: Request) {
       }
     }
 
-    // Sync newly created account into SQLite relational schema (non-fatal on read-only serverless)
+    // Sync newly created account into SQLite relational schema using the EXACT same salt & hash
     try {
-      const salt = crypto.randomBytes(16).toString("hex");
-      const hash = crypto.scryptSync(parsed.password, salt, 64).toString("hex");
+      const salt = created.passwordSalt;
+      const hash = created.passwordHash;
       const metadataJson = JSON.stringify({
         collegeId: parsed.collegeId || null,
         collegeName: parsed.collegeName || null,

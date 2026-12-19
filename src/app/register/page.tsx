@@ -514,12 +514,8 @@ export default function RegisterPage() {
         description: `Redirecting to your ${res.data.user.role} portal.`,
         variant: "success",
       });
-      router.replace(destination);
-      setTimeout(() => {
-        if (typeof window !== "undefined" && window.location.pathname === "/register") {
-          window.location.assign(destination);
-        }
-      }, 450);
+      // Full navigation ensures the newly set HttpOnly session cookie is sent through proxy.ts
+      window.location.assign(destination);
     } catch (err) {
       setSubmitting(false);
       failValidation(

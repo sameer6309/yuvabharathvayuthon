@@ -32,8 +32,14 @@ export async function GET(
     }
 
     if (role === "student") {
-      const skillsCount = (await queryOne<{ c: number }>(`SELECT COUNT(*) AS c FROM student_skills WHERE student_id = ?`, [user.id]))?.c ?? 0;
-      const appsCount = (await queryOne<{ c: number }>(`SELECT COUNT(*) AS c FROM applications WHERE student_id = ?`, [user.id]))?.c ?? 0;
+      let skillsCount = 0;
+      let appsCount = 0;
+      try {
+        skillsCount = (await queryOne<{ c: number }>(`SELECT COUNT(*) AS c FROM student_skills WHERE student_id = ?`, [user.id]))?.c ?? 0;
+        appsCount = (await queryOne<{ c: number }>(`SELECT COUNT(*) AS c FROM applications WHERE student_id = ?`, [user.id]))?.c ?? 0;
+      } catch {
+        // Non-fatal when local SQLite is unavailable on serverless hosts
+      }
       return NextResponse.json({ ok: true, role, user, skillsCount, appsCount });
     }
 

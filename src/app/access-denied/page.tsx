@@ -2,6 +2,7 @@ import React from "react";
 import Link from "next/link";
 import { ShieldAlert, ArrowRight } from "lucide-react";
 import { getServerSession, ROLE_PORTAL_MAP } from "@/lib/server-auth";
+import { BrandLogo } from "@/components/layout/BrandLogo";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,9 @@ export default async function AccessDeniedPage({
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#F5F8FC] px-4 py-12">
       <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+        <Link href="/" className="inline-block mb-5">
+          <BrandLogo variant="light" size="sm" />
+        </Link>
         <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
           <ShieldAlert className="h-6 w-6" aria-hidden="true" />
         </div>

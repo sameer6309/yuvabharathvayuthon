@@ -446,6 +446,34 @@ export function authenticateCredentials(
   };
 }
 
+export function verifyPasswordHash(password: string, salt: string, expectedHash: string): boolean {
+  if (!salt || !expectedHash) return false;
+  try {
+    return verifyPassword(password, salt, expectedHash);
+  } catch {
+    return false;
+  }
+}
+
+export function cacheAuthenticatedAccount(input: {
+  id: string;
+  name: string;
+  email: string;
+  mobile: string;
+  role: UserRole;
+  organisation: string;
+  district?: string;
+  state?: string;
+  passwordSalt: string;
+  passwordHash: string;
+  approved: boolean;
+}) {
+  const { accounts, revokedTokens } = readAuthStore();
+  accounts.set(input.email.toLowerCase(), input);
+  globalThis.__yuvaAuthAccounts = accounts;
+  writeAuthStore(accounts, revokedTokens);
+}
+
 export function registerPublicAccount(input: {
   name: string;
   email: string;
@@ -455,7 +483,9 @@ export function registerPublicAccount(input: {
   organisation?: string;
   state?: string;
   district?: string;
-}): { ok: true; user: AuthUser } | { ok: false; status: number; error: string } {
+}):
+  | { ok: true; user: AuthUser; passwordSalt: string; passwordHash: string }
+  | { ok: false; status: number; error: string } {
   if (!PUBLIC_REGISTER_ROLES.includes(input.role)) {
     return {
       ok: false,
@@ -501,6 +531,8 @@ export function registerPublicAccount(input: {
 
   return {
     ok: true,
+    passwordSalt: created.passwordSalt,
+    passwordHash: created.passwordHash,
     user: {
       id: created.id,
       name: created.name,

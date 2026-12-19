@@ -2,9 +2,11 @@ import { NextResponse } from "next/server";
 import {
   authenticateCredentials,
   buildSessionCookieConfig,
+  cacheAuthenticatedAccount,
   ROLE_PORTAL_MAP,
+  verifyPasswordHash,
 } from "@/lib/server-auth";
-import { execute } from "@/lib/db";
+import { execute, queryOne } from "@/lib/db";
 import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
 import { createSupabaseServerClientOrNull } from "@/lib/supabase/server";
 import { ForbiddenError, handleApiError, UnauthorizedError } from "@/lib/services/errors";
@@ -158,21 +160,84 @@ export async function POST(request: Request) {
     // 2. Fallback to local auth store (supports pre-seeded pilot accounts & offline/local mode)
     if (!resolvedUser) {
       const localAuth = authenticateCredentials(email, password);
-      if (!localAuth.ok) {
+      if (localAuth.ok) {
+        resolvedUser = localAuth.user;
+      } else {
+        // 3. Fallback to SQLite profiles + user_roles (fixes accounts missing from gitignored auth-store.json)
+        let dbError: string | null = null;
         try {
-          await recordAuditLog({
-            actorId: email.toLowerCase(),
-            actorRole: "guest",
-            action: "LOGIN_FAILED",
-            resource: "/api/auth/login",
-            outcome: "Blocked",
-          });
+          const row = await queryOne<{
+            id: string;
+            email: string;
+            name: string;
+            mobile: string;
+            password_salt: string;
+            password_hash: string;
+            institution: string;
+            district: string | null;
+            state: string | null;
+            approved: number;
+            email_verified: number;
+            role: UserRole | null;
+          }>(
+            `SELECT p.id, p.email, p.name, p.mobile, p.password_salt, p.password_hash,
+                    p.institution, p.district, p.state, p.approved, p.email_verified, r.role
+             FROM profiles p
+             LEFT JOIN user_roles r ON r.profile_id = p.id
+             WHERE LOWER(p.email) = LOWER(?)
+             LIMIT 1`,
+            [email.trim()]
+          );
+
+          if (row) {
+            if (row.approved === 0) {
+              dbError = "This account is awaiting institutional verification and approval.";
+            } else if (verifyPasswordHash(password, row.password_salt, row.password_hash)) {
+              const role: UserRole = row.role && VALID_ROLES.has(row.role) ? row.role : "student";
+              resolvedUser = {
+                id: row.id,
+                name: row.name,
+                email: row.email.toLowerCase(),
+                role,
+                organisation: row.institution || "",
+                district: row.district || undefined,
+                state: row.state || undefined,
+                isDemo: false,
+              };
+              cacheAuthenticatedAccount({
+                id: row.id,
+                name: row.name,
+                email: row.email.toLowerCase(),
+                mobile: row.mobile || "",
+                role,
+                organisation: row.institution || "",
+                district: row.district || undefined,
+                state: row.state || undefined,
+                passwordSalt: row.password_salt,
+                passwordHash: row.password_hash,
+                approved: true,
+              });
+            }
+          }
         } catch {
-          // Non-fatal in read-only serverless environments
+          // Non-fatal if SQLite unavailable
         }
-        throw new UnauthorizedError(localAuth.error);
+
+        if (!resolvedUser) {
+          try {
+            await recordAuditLog({
+              actorId: email.toLowerCase(),
+              actorRole: "guest",
+              action: "LOGIN_FAILED",
+              resource: "/api/auth/login",
+              outcome: "Blocked",
+            });
+          } catch {
+            // Non-fatal in read-only serverless environments
+          }
+          throw new UnauthorizedError(dbError || localAuth.error);
+        }
       }
-      resolvedUser = localAuth.user;
     }
 
     // 3. Best-effort SQLite timestamp update & audit log (never block valid login on disk errors)
