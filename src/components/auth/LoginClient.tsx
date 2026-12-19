@@ -214,7 +214,8 @@ export function LoginClient({
       nextPath && nextPath.startsWith(res.data.redirectTo)
         ? nextPath
         : res.data.redirectTo;
-    router.replace(destination);
+    // Use full navigation so the newly set HttpOnly cookie is guaranteed on the /portal/* request
+    window.location.assign(destination);
   };
 
   return (

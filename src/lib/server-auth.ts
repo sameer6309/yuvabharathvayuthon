@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { cookies } from "next/headers";
 import type { AuthUser, UserRole } from "@/types/yuva";
@@ -61,23 +62,63 @@ export interface SessionPayload {
   exp: number;
 }
 
-const DATA_DIR = path.join(process.cwd(), "data");
+const PRIMARY_DATA_DIR = path.join(process.cwd(), "data");
+const TMP_DATA_DIR = path.join(os.tmpdir(), "yuva-bharath-data");
+
+function resolveAuthDataDir(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY) {
+    try {
+      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+      return TMP_DATA_DIR;
+    } catch {
+      return PRIMARY_DATA_DIR;
+    }
+  }
+  try {
+    fs.mkdirSync(PRIMARY_DATA_DIR, { recursive: true });
+    fs.accessSync(PRIMARY_DATA_DIR, fs.constants.W_OK);
+    return PRIMARY_DATA_DIR;
+  } catch {
+    try {
+      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+    } catch {
+      // Ignore
+    }
+    return TMP_DATA_DIR;
+  }
+}
+
+const DATA_DIR = resolveAuthDataDir();
 const STORE_FILE = path.join(DATA_DIR, "auth-store.json");
 const SECRET_FILE = path.join(DATA_DIR, "auth-secret.key");
 
 declare global {
   var __yuvaAuthSecret: string | undefined;
+  var __yuvaAuthAccounts: Map<string, StoredAccount> | undefined;
+  var __yuvaRevokedTokens: RevokedTokenEntry[] | undefined;
 }
 
 function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+  } catch {
+    // Non-fatal on read-only environments
   }
 }
 
 function getSigningSecret(): string {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.length >= 16) {
     return process.env.AUTH_SECRET;
+  }
+  // Serverless-safe deterministic secret shared across instances when service role key is set
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (serviceKey && serviceKey.length >= 16) {
+    return crypto
+      .createHmac("sha256", "yuva-bharath-session-signing-v1")
+      .update(serviceKey)
+      .digest("hex");
   }
   if (globalThis.__yuvaAuthSecret) {
     return globalThis.__yuvaAuthSecret;
@@ -152,8 +193,8 @@ function readAuthStore(): {
   accounts: Map<string, StoredAccount>;
   revokedTokens: RevokedTokenEntry[];
 } {
-  const accounts = new Map<string, StoredAccount>();
-  let revokedTokens: RevokedTokenEntry[] = [];
+  const accounts = globalThis.__yuvaAuthAccounts ?? new Map<string, StoredAccount>();
+  let revokedTokens: RevokedTokenEntry[] = globalThis.__yuvaRevokedTokens ?? [];
 
   try {
     ensureDataDir();
@@ -256,6 +297,9 @@ function readAuthStore(): {
       changed = true;
     }
   }
+
+  globalThis.__yuvaAuthAccounts = accounts;
+  globalThis.__yuvaRevokedTokens = revokedTokens;
 
   if (changed) {
     writeAuthStore(accounts, revokedTokens);

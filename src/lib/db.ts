@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import initSqlJs, { type Database, type SqlValue } from "sql.js";
 import {
@@ -19,7 +20,33 @@ import {
 import { INDIA_COLLEGES_SEED } from "@/lib/data/colleges-directory";
 import type { UserRole } from "@/types/yuva";
 
-const DATA_DIR = path.join(process.cwd(), "data");
+const PRIMARY_DATA_DIR = path.join(process.cwd(), "data");
+const TMP_DATA_DIR = path.join(os.tmpdir(), "yuva-bharath-data");
+
+function resolveWritableDataDir(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY) {
+    try {
+      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+      return TMP_DATA_DIR;
+    } catch {
+      return PRIMARY_DATA_DIR;
+    }
+  }
+  try {
+    fs.mkdirSync(PRIMARY_DATA_DIR, { recursive: true });
+    fs.accessSync(PRIMARY_DATA_DIR, fs.constants.W_OK);
+    return PRIMARY_DATA_DIR;
+  } catch {
+    try {
+      fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+    } catch {
+      // Ignore
+    }
+    return TMP_DATA_DIR;
+  }
+}
+
+const DATA_DIR = resolveWritableDataDir();
 const SQLITE_FILE = path.join(DATA_DIR, "yuva-bharath.sqlite");
 const AUTH_JSON_FILE = path.join(DATA_DIR, "auth-store.json");
 const MIGRATION_FILE = path.join(process.cwd(), "db", "migrations", "001_initial_schema.sql");
@@ -39,32 +66,36 @@ function ensureDataDir() {
 }
 
 function flushDatabase(db: Database) {
-  ensureDataDir();
-  const buf = Buffer.from(db.export());
-  const tmp = `${SQLITE_FILE}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs.writeFileSync(tmp, buf);
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        fs.renameSync(tmp, SQLITE_FILE);
-        return;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
-          throw err;
+    ensureDataDir();
+    const buf = Buffer.from(db.export());
+    const tmp = `${SQLITE_FILE}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, buf);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          fs.renameSync(tmp, SQLITE_FILE);
+          return;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+            throw err;
+          }
+          // Brief pause for Windows/OneDrive file-indexer release
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
         }
-        // Brief pause for Windows/OneDrive file-indexer release
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+      }
+      // Fallback in-place overwrite if rename target remains momentarily locked
+      fs.writeFileSync(SQLITE_FILE, buf);
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup error on locked temp file
       }
     }
-    // Fallback in-place overwrite if rename target remains momentarily locked
-    fs.writeFileSync(SQLITE_FILE, buf);
-  } finally {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {
-      // Ignore cleanup error on locked temp file
-    }
+  } catch {
+    // Non-fatal on read-only serverless filesystems; keep in-memory DB running
   }
 }
 

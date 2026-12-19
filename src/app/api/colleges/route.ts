@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { execute, newId, queryAll, queryOne } from "@/lib/db";
 import { getServerSession } from "@/lib/server-auth";
-import { COLLEGE_TYPES } from "@/lib/data/colleges-directory";
+import { COLLEGE_TYPES, INDIA_COLLEGES_SEED } from "@/lib/data/colleges-directory";
 import { matchesCollegeSearch } from "@/lib/data/college-search";
 import { getDistrictsForState } from "@/lib/data/india-locations";
 import { isSupabaseConfigured, getSupabaseServerClient } from "@/lib/supabase";
@@ -49,22 +49,26 @@ interface MappedCollege {
   verificationStatus: "verified" | "pending" | "rejected";
 }
 
+const COLLEGES_SB_BACKOFF_MS = 60_000;
+let collegesSbBackoffUntil = 0;
+
 async function fetchSupabaseCollegesSafe(params: {
   state?: string;
   district?: string;
   collegeType?: string;
   includePending: boolean;
 }): Promise<MappedCollege[]> {
-  if (!isSupabaseConfigured()) return [];
+  if (!isSupabaseConfigured() || Date.now() < collegesSbBackoffUntil) return [];
 
   try {
-    const supabase = await createSupabaseServerClientOrNull();
+    const supabase =
+      getSupabaseServerClient() ?? (await createSupabaseServerClientOrNull());
     if (!supabase) return [];
 
     let q = supabase
       .from("colleges")
       .select("*")
-      .limit(200);
+      .limit(500);
 
     if (params.includePending) {
       q = q.in("verification_status", ["verified", "pending"]);
@@ -84,12 +88,16 @@ async function fetchSupabaseCollegesSafe(params: {
     const result = await Promise.race([
       q,
       new Promise<{ data: null; error: Error }>((resolve) =>
-        setTimeout(() => resolve({ data: null, error: new Error("timeout") }), 1500)
+        setTimeout(() => resolve({ data: null, error: new Error("timeout") }), 2500)
       ),
     ]);
 
-    if (!result || result.error || !Array.isArray(result.data)) return [];
+    if (!result || result.error || !Array.isArray(result.data)) {
+      collegesSbBackoffUntil = Date.now() + COLLEGES_SB_BACKOFF_MS;
+      return [];
+    }
 
+    collegesSbBackoffUntil = 0;
     return result.data.map((r: Record<string, unknown>) => ({
       id: String(r.id || newId("sb-col")),
       name: String(r.name || ""),
@@ -106,8 +114,47 @@ async function fetchSupabaseCollegesSafe(params: {
           : "pending",
     }));
   } catch {
+    collegesSbBackoffUntil = Date.now() + COLLEGES_SB_BACKOFF_MS;
     return [];
   }
+}
+
+function getBundledCollegesFiltered(params: {
+  state?: string;
+  district?: string;
+  collegeType?: string;
+  includePending: boolean;
+}): MappedCollege[] {
+  return INDIA_COLLEGES_SEED.filter((c) => {
+    if (params.includePending) {
+      if (c.verificationStatus !== "verified" && c.verificationStatus !== "pending") return false;
+    } else if (c.verificationStatus !== "verified") {
+      return false;
+    }
+    if (params.state && params.state !== "all" && c.state.toLowerCase() !== params.state.toLowerCase()) {
+      return false;
+    }
+    if (params.district && params.district !== "all" && c.district.toLowerCase() !== params.district.toLowerCase()) {
+      return false;
+    }
+    if (params.collegeType && params.collegeType !== "all" && c.collegeType !== params.collegeType) {
+      return false;
+    }
+    return true;
+  })
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      location: c.location || `${c.district}, ${c.state}`,
+      state: c.state,
+      district: c.district,
+      collegeType: c.collegeType,
+      affiliation: c.affiliation,
+      website: c.website || "",
+      aliases: c.aliases || [],
+      verificationStatus: c.verificationStatus,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export async function GET(request: Request) {
@@ -142,45 +189,63 @@ export async function GET(request: Request) {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = await queryAll<{
-      id: string;
-      name: string;
-      location: string;
-      state: string;
-      district: string;
-      college_type: string;
-      affiliation: string;
-      website: string;
-      aliases_json: string;
-      verification_status: "verified" | "pending" | "rejected";
-    }>(
-      `SELECT id, name, location, state, district, college_type, affiliation, website, aliases_json, verification_status
-       FROM colleges ${whereClause}
-       ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC
-       LIMIT 350`,
-      params
-    );
+    let localMapped: MappedCollege[] = [];
+    let source = "directory-seed";
+    try {
+      const rows = await queryAll<{
+        id: string;
+        name: string;
+        location: string;
+        state: string;
+        district: string;
+        college_type: string;
+        affiliation: string;
+        website: string;
+        aliases_json: string;
+        verification_status: "verified" | "pending" | "rejected";
+      }>(
+        `SELECT id, name, location, state, district, college_type, affiliation, website, aliases_json, verification_status
+         FROM colleges ${whereClause}
+         ORDER BY CASE WHEN verification_status = 'verified' THEN 0 ELSE 1 END, name ASC
+         LIMIT 500`,
+        params
+      );
 
-    const localMapped: MappedCollege[] = rows.map((r) => {
-      let aliases: string[] = [];
-      try {
-        aliases = JSON.parse(r.aliases_json || "[]");
-      } catch {
-        aliases = [];
-      }
-      return {
-        id: r.id,
-        name: r.name,
-        location: r.location || `${r.district}, ${r.state}`,
-        state: r.state,
-        district: r.district,
-        collegeType: r.college_type,
-        affiliation: r.affiliation,
-        website: r.website,
-        aliases,
-        verificationStatus: r.verification_status,
-      };
-    });
+      localMapped = rows.map((r) => {
+        let aliases: string[] = [];
+        try {
+          aliases = JSON.parse(r.aliases_json || "[]");
+        } catch {
+          aliases = [];
+        }
+        return {
+          id: r.id,
+          name: r.name,
+          location: r.location || `${r.district}, ${r.state}`,
+          state: r.state,
+          district: r.district,
+          collegeType: r.college_type,
+          affiliation: r.affiliation,
+          website: r.website,
+          aliases,
+          verificationStatus: r.verification_status,
+        };
+      });
+      if (localMapped.length > 0) source = "database";
+    } catch {
+      // Production serverless fallback when SQLite WASM / disk is unavailable
+      localMapped = [];
+    }
+
+    // Always merge bundled India directory seed so production dropdown is never empty
+    if (localMapped.length === 0) {
+      localMapped = getBundledCollegesFiltered({
+        state,
+        district,
+        collegeType,
+        includePending,
+      });
+    }
 
     // Optional read-only merge from existing Supabase colleges table when reachable
     const remoteMapped = await fetchSupabaseCollegesSafe({
@@ -189,6 +254,9 @@ export async function GET(request: Request) {
       collegeType,
       includePending,
     });
+    if (remoteMapped.length > 0) {
+      source = source === "database" ? "database+supabase" : "supabase+directory";
+    }
 
     const seenKeys = new Set(
       localMapped.map(
@@ -217,6 +285,8 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       ok: true,
+      source,
+      total: filtered.length,
       colleges: filtered.slice(0, 250),
     });
   } catch (err) {

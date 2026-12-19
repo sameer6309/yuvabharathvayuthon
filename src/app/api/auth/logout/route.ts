@@ -16,17 +16,21 @@ export async function POST(request: Request) {
   revokeSessionToken(token);
 
   if (session.authenticated) {
-    await execute(
-      `INSERT OR IGNORE INTO revoked_tokens (jti, exp) VALUES (?, ?)`,
-      [session.payload.jti, session.payload.exp]
-    );
-    await recordAuditLog({
-      actorId: session.user.id,
-      actorRole: session.user.role,
-      action: "LOGOUT",
-      resource: "/api/auth/logout",
-      outcome: "Allowed",
-    });
+    try {
+      await execute(
+        `INSERT OR IGNORE INTO revoked_tokens (jti, exp) VALUES (?, ?)`,
+        [session.payload.jti, session.payload.exp]
+      );
+      await recordAuditLog({
+        actorId: session.user.id,
+        actorRole: session.user.role,
+        action: "LOGOUT",
+        resource: "/api/auth/logout",
+        outcome: "Allowed",
+      });
+    } catch {
+      // Non-fatal in serverless environments
+    }
   }
 
   const response = NextResponse.json({ ok: true, message: "Signed out successfully." });
