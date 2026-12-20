@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
+import { CinematicIntro } from "@/components/layout/CinematicIntro";
 
 const WORKFLOW_STEPS = [
   {
@@ -103,6 +104,7 @@ const OPPORTUNITY_CATEGORIES = [
 export default function HomePage() {
   return (
     <div className="min-h-screen flex flex-col bg-[#F5F8FC] text-[#10283F]">
+      <CinematicIntro />
       <Navbar />
 
       <main className="flex-1">

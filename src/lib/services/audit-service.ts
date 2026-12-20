@@ -9,21 +9,28 @@ export async function recordAuditLog(input: {
   outcome: "Allowed" | "Blocked" | "Flagged";
   metadata?: Record<string, unknown>;
 }): Promise<void> {
-  const id = newId("aud");
-  // Never store sensitive fields in metadata
-  await execute(
-    `INSERT INTO audit_logs (id, actor_id, actor_role, action, resource, outcome, metadata_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      input.actorId,
-      input.actorRole,
-      input.action,
-      input.resource,
-      input.outcome,
-      JSON.stringify(input.metadata || {}),
-    ]
-  );
+  try {
+    const id = newId("aud");
+    // Never store sensitive fields in metadata
+    await execute(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, resource, outcome, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.actorId,
+        input.actorRole,
+        input.action,
+        input.resource,
+        input.outcome,
+        JSON.stringify(input.metadata || {}),
+      ]
+    );
+  } catch (err) {
+    console.warn("[Audit] Non-fatal audit log write skipped:", {
+      action: input.action,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 export async function listAuditLogs(limit = 50): Promise<AuditLogEntry[]> {

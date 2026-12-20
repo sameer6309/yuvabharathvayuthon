@@ -18,6 +18,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { StudentShell } from "@/components/portals/StudentShell";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { ResumeOnboardingFlow } from "@/components/resume/ResumeOnboardingFlow";
 import { useYuva } from "@/context/YuvaContext";
 import { DashboardCard } from "@/components/ui/DashboardCard";
@@ -68,11 +69,12 @@ export default function ResumeAnalyzerPage() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         analysis?: ResumeSkillGapAnalysis;
       };
       if (!res.ok || !json.ok || !json.analysis) {
-        throw new Error(json.error || "Unable to analyze resume right now.");
+        throw new Error(extractApiErrorMessage(json, "Unable to analyze resume right now."));
       }
       setAnalysis(json.analysis);
       pushToast({

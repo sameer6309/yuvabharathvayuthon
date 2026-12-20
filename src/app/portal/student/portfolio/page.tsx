@@ -12,6 +12,7 @@ import {
   Save,
 } from "lucide-react";
 import { StudentShell } from "@/components/portals/StudentShell";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { useYuva } from "@/context/YuvaContext";
 import { DashboardCard } from "@/components/ui/DashboardCard";
 import { Badge } from "@/components/ui/Badge";
@@ -145,11 +146,12 @@ export default function PortfolioGeneratorPage() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         portfolio?: { slug: string; isPublished: boolean };
       };
       if (!res.ok || !json.ok || !json.portfolio) {
-        throw new Error(json.error || "Could not save portfolio.");
+        throw new Error(extractApiErrorMessage(json, "Could not save portfolio."));
       }
       setSlug(json.portfolio.slug);
       setIsPublished(json.portfolio.isPublished);

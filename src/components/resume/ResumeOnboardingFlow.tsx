@@ -18,6 +18,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { useYuva } from "@/context/YuvaContext";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { extractResumeFileText } from "@/lib/resume-ocr";
 import { parseResumeText } from "@/lib/resume-parser";
 import { Badge } from "@/components/ui/Badge";
@@ -130,7 +131,9 @@ export function ResumeOnboardingFlow({
           if (xhr.status >= 200 && xhr.status < 300 && json.ok && json.resumeUpload) {
             resolve(json.resumeUpload as ResumeUploadMetadata);
           } else {
-            reject(new Error(json.error || `Upload failed (HTTP ${xhr.status}).`));
+            reject(
+              new Error(extractApiErrorMessage(json, `Upload failed (HTTP ${xhr.status}).`))
+            );
           }
         } catch {
           reject(new Error("Invalid response received from upload endpoint."));
@@ -223,13 +226,14 @@ export function ResumeOnboardingFlow({
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         resumeUpload?: ResumeUploadMetadata;
         resume?: ResumeData;
       };
 
       if (!res.ok || !json.ok) {
-        throw new Error(json.error || "Failed to save reviewed resume details.");
+        throw new Error(extractApiErrorMessage(json, "Failed to save reviewed resume details."));
       }
 
       if (json.resumeUpload) setResumeUpload(json.resumeUpload);

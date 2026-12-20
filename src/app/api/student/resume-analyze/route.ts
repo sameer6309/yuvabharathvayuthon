@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { execute, queryOne } from "@/lib/db";
+import { execute, newId, queryOne } from "@/lib/db";
 import { requireRole } from "@/lib/services/authz-service";
 import { recordAuditLog } from "@/lib/services/audit-service";
 import { handleApiError } from "@/lib/services/errors";
@@ -86,6 +86,22 @@ export async function POST() {
       opportunities,
       existingCompletedStepIds: saved.completedStepIds,
     });
+
+    // Ensure a resumes row exists so brand-new Supabase students persist analysis & roadmap progress
+    await execute(
+      `INSERT OR IGNORE INTO resumes
+       (id, student_id, full_name, email, analysis_json, roadmap_progress_json, analyzed_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+      [
+        newId("res"),
+        user.id,
+        resume.fullName || user.name,
+        resume.email || user.email,
+        JSON.stringify(analysis),
+        JSON.stringify(analysis.completedStepIds),
+        analysis.analyzedAt,
+      ]
+    );
 
     await execute(
       `UPDATE resumes

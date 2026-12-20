@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { StudentShell } from "@/components/portals/StudentShell";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { useYuva } from "@/context/YuvaContext";
 import { DashboardCard } from "@/components/ui/DashboardCard";
 import { Badge } from "@/components/ui/Badge";
@@ -90,7 +91,7 @@ export default function CoverLetterGeneratorPage() {
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.ok) {
-        throw new Error(json.error || "Could not generate cover letter.");
+        throw new Error(extractApiErrorMessage(json, "Could not generate cover letter."));
       }
       setContent(json.content);
       setMatchedSkills(json.matchedSkills || []);
@@ -135,7 +136,7 @@ export default function CoverLetterGeneratorPage() {
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.ok) {
-        throw new Error(json.error || "Failed to save cover letter.");
+        throw new Error(extractApiErrorMessage(json, "Failed to save cover letter."));
       }
       setActiveId(json.id);
       await loadSaved();

@@ -16,6 +16,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { StudentShell } from "@/components/portals/StudentShell";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { useYuva } from "@/context/YuvaContext";
 import { DashboardCard } from "@/components/ui/DashboardCard";
 import { Badge } from "@/components/ui/Badge";
@@ -44,11 +45,12 @@ export default function SkillGapAnalysisPage() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         analysis?: ResumeSkillGapAnalysis | null;
       };
       if (runFresh && (!res.ok || !json.ok || !json.analysis)) {
-        throw new Error(json.error || "Unable to refresh skill gap analysis.");
+        throw new Error(extractApiErrorMessage(json, "Unable to refresh skill gap analysis."));
       }
       if (json.ok && json.analysis) {
         setAnalysis(json.analysis);

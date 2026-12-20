@@ -16,6 +16,7 @@ import {
   Video,
 } from "lucide-react";
 import { useYuva } from "@/context/YuvaContext";
+import { extractApiErrorMessage } from "@/lib/api-error-message";
 import { DashboardCard } from "@/components/ui/DashboardCard";
 import { Badge } from "@/components/ui/Badge";
 
@@ -251,11 +252,12 @@ export function VideoMockInterview() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         questions?: string[];
       };
       if (!res.ok || !json.ok || !json.questions?.length) {
-        throw new Error(json.error || "Could not generate questions.");
+        throw new Error(extractApiErrorMessage(json, "Could not generate questions."));
       }
       setQuestions(json.questions);
       setAnswers(json.questions.map(() => ""));
@@ -297,11 +299,12 @@ export function VideoMockInterview() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        error?: string;
+        message?: string;
+        error?: unknown;
         feedback?: InterviewFeedback;
       };
       if (!res.ok || !json.ok || !json.feedback) {
-        throw new Error(json.error || "Could not evaluate interview.");
+        throw new Error(extractApiErrorMessage(json, "Could not evaluate interview."));
       }
       setFeedback(json.feedback);
       pushToast({
